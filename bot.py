@@ -3,6 +3,7 @@ foydalanuvchi akkaunti nomidan avto-javob beradi. Parol/kod/sessiya so'ralmaydi.
 import asyncio, html, json, logging, os, re, time
 
 import aiosqlite
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart, StateFilter
@@ -18,6 +19,22 @@ ADMINS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 TZ = int(os.getenv("TZ_OFFSET", "5"))  # Toshkent: UTC+5
 GREET = "__greet"
+SUPPORT = os.getenv("SUPPORT_USERNAME", "").lstrip("@")
+
+PRIVACY = """🔐 MAXFIYLIK SIYOSATI (Javobix)
+
+Nima saqlanadi:
+- Telegram ID, ismingiz va sozlamalaringiz
+- akkaunt ulanishi identifikatori
+- siz qo'shgan javoblar (matn va fayl identifikatorlari)
+- sizga yozgan suhbatdoshlarning ID va ismi, qora/oq ro'yxat
+- statistika: sana va ishlagan kalit so'z
+
+Suhbatdosh xabarlarining matni bazada saqlanmaydi. Bot ularni javob tanlash uchun o'qiydi va javob topilmasa yoki bot haqida so'ralsa, sizga xabar yuboradi.
+
+Ma'lumotlar sotilmaydi va reklama uchun uchinchi shaxslarga berilmaydi. Ular bot ishlaydigan serverda (Render) saqlanadi va bot egasi unga kirish imkoniga ega.
+
+O'chirish: menyudagi "🗑 Ma'lumotlarimni o'chirish" tugmasi. Keyin Telegram sozlamalaridan botni ham uzing."""
 
 router = Router()
 db: aiosqlite.Connection
@@ -74,6 +91,11 @@ Javob suhbatdosh xabariga reply qilib yuboriladi.
 
 # odam botmi deb so'rayotganini aniqlash
 BOT_QUESTION = re.compile(r"\b(bot(mi|misan|misiz|sizmi|misizmi|san|siz)?|robot\w*|бот\w*|робот\w*|avtojavob\w*)\b", re.I)
+
+
+@router.message(Command("privacy"), F.chat.type == "private")
+async def privacy(m: Message):
+    await m.answer(PRIVACY)
 
 
 class S(StatesGroup):
@@ -215,7 +237,8 @@ async def menu(msg: Message, uid: int):
         [("🕘 Ish vaqti", "hours"), ("👋 Salomlashish", "greet")],
         [("🚫 Qora/oq ro'yxat", "bw:0"), ("📊 Statistika", "stats")],
         [("💾 Zaxira", "backup"), ("♻️ Tiklash", "restore")],
-        [("❓ Qo'llanma", "help")]))
+        [("❓ Qo'llanma", "help"), ("🆘 Yordam", "support")],
+        [("🔐 Maxfiylik", "privacy"), ("🗑 Ma'lumotlarimni o'chirish", "wipe")]))
 
 
 @router.message(CommandStart(), F.chat.type == "private")
@@ -307,7 +330,23 @@ async def user_cb(c: CallbackQuery, state: FSMContext):
         return await menu(c.message, uid)
     if not u["agreed"]:
         return await c.message.answer("Avval /start bosib rozilik bering.")
-    if data == "hours":
+    if data == "privacy":
+        await c.message.answer(PRIVACY, reply_markup=kb([("⬅️ Menyu", "cancel")]))
+    elif data == "support":
+        rows = [[Btn(text="✍️ Yozish", url=f"https://t.me/{SUPPORT}")]] if SUPPORT else []
+        rows.append([Btn(text="⬅️ Menyu", callback_data="cancel")])
+        text = "Muammo yoki taklif bo'lsa yozing." if SUPPORT else "Yordam aloqasi hali sozlanmagan."
+        await c.message.answer(text, reply_markup=Kb(inline_keyboard=rows))
+    elif data == "wipe":
+        await c.message.answer("⚠️ Javoblar, chatlar, statistika va sozlamalar butunlay o'chadi. Qaytarib bo'lmaydi.",
+                               reply_markup=kb([("🗑 Ha, o'chirilsin", "wipe_yes")], [("❌ Yo'q", "cancel")]))
+    elif data == "wipe_yes":
+        await state.clear()
+        for table in ("rules", "chats", "lists", "log", "conns"):
+            await q(f"DELETE FROM {table} WHERE owner=?", uid)
+        await q("DELETE FROM users WHERE id=?", uid)
+        await c.message.edit_text("✅ Ma'lumotlaringiz o'chirildi. Telegram sozlamalaridan botni ham uzing. Qayta boshlash: /start")
+    elif data == "hours":
         await state.set_state(S.hours)
         await c.message.answer("Bot qaysi soatlarda javob bersin? Masalan: 22-8",
                                reply_markup=kb([("🌐 Doim", "always")], [("❌ Bekor qilish", "cancel")]))
@@ -593,6 +632,23 @@ async def on_business(m: Message, bot: Bot):
             await q("INSERT INTO log VALUES(?,?,?)", owner, today(), rule["keyword"])
 
 
+async def start_web():
+    app = web.Application()
+
+    async def home(_):
+        return web.Response(text="Javobix ishlayapti")
+
+    async def policy(_):
+        return web.Response(text=PRIVACY, content_type="text/plain", charset="utf-8")
+
+    app.router.add_get("/", home)
+    app.router.add_get("/privacy", policy)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
+    return runner
+
+
 async def main():
     global db
     logging.basicConfig(level=logging.INFO)
@@ -603,9 +659,11 @@ async def main():
     bot = Bot(TOKEN)
     dp = Dispatcher()
     dp.include_router(router)
+    runner = await start_web()
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
+        await runner.cleanup()
         await db.close()
 
 
