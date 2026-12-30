@@ -107,6 +107,7 @@ class S(StatesGroup):
     broadcast = State()
     ad = State()
     ban = State()
+    emoji = State()
     number = State()
     hours = State()
     restore = State()
@@ -114,6 +115,19 @@ class S(StatesGroup):
 
 
 CANCEL = Kb(inline_keyboard=[[Btn(text="❌ Bekor qilish", callback_data="cancel")]])
+
+
+@router.message(S.emoji)
+async def set_emoji(m: Message, state: FSMContext):
+    if m.from_user.id not in ADMINS:
+        return
+    found = {e.extract_from(m.text): e.custom_emoji_id for e in m.entities or [] if e.type == "custom_emoji"}
+    if not found:
+        return await m.answer("Premium emoji topilmadi.", reply_markup=CANCEL)
+    EMOJI.update(found)
+    await q("INSERT OR REPLACE INTO settings VALUES('emoji',?)", json.dumps(EMOJI))
+    await state.clear()
+    await m.answer(f"✅ {len(found)} ta emoji saqlandi: {' '.join(found)}")
 
 
 @router.message(S.ban, F.text.regexp(r"^\d+$"))
@@ -182,7 +196,7 @@ async def auto_pick(msg: Message, uid: int, page: int):
     if nav:
         buttons.append(nav)
     buttons.append([("✅ Tayyor", "auto")])
-    text = "Chatlarni tanlang (10 tagacha):" if rows else "Hali chat yo'q. Avval kimdir sizga yozishi kerak."
+    text = "Shaxsiy chatlarni tanlang (10 tagacha). Guruhlar chiqmaydi:" if rows else "Hali chat yo'q. Avval kimdir sizga yozishi kerak."
     await msg.edit_text(text, reply_markup=kb(*buttons))
 
 
@@ -345,6 +359,44 @@ def match(keyword: str, text: str) -> bool:
                and difflib.SequenceMatcher(None, w, x).ratio() >= 0.75 for x in re.findall(r"[\w']+", t))
 
 
+EMOJI: dict[str, str] = {}  # oddiy emoji -> premium emoji ID (admin sozlaydi)
+
+
+def utf16(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+async def premium_emoji(make_request, bot, method):
+    """Yuborilayotgan matndagi oddiy emojilarni premium emojiga almashtiradi."""
+    update = {}
+    if EMOJI:
+        pattern = re.compile("|".join(map(re.escape, sorted(EMOJI, key=len, reverse=True))))
+        for field, ent_field in (("text", "entities"), ("caption", "caption_entities")):
+            text = getattr(method, field, None)
+            if not isinstance(text, str) or not hasattr(method, ent_field) or not pattern.search(text):
+                continue
+            mode = getattr(method, "parse_mode", None)
+            if mode == "HTML":
+                update[field] = pattern.sub(lambda x: f'<tg-emoji emoji-id="{EMOJI[x[0]]}">{x[0]}</tg-emoji>', text)
+                continue
+            if isinstance(mode, str):
+                continue
+            ents = list(getattr(method, ent_field) or [])
+            taken = [(e.offset, e.offset + e.length) for e in ents if e.type in ("custom_emoji", "code", "pre")]
+            for x in pattern.finditer(text):
+                off, size = utf16(text[:x.start()]), utf16(x[0])
+                if not any(off < end and off + size > start for start, end in taken):
+                    ents.append(MessageEntity(type="custom_emoji", offset=off, length=size,
+                                              custom_emoji_id=EMOJI[x[0]]))
+            update[ent_field] = ents
+    if update:
+        try:
+            return await make_request(bot, method.model_copy(update=update))
+        except TelegramBadRequest as e:
+            logging.warning("Premium emoji ishlamadi: %s", e)
+    return await make_request(bot, method)
+
+
 async def get_user(uid):
     rows = await q("SELECT * FROM users WHERE id=?", uid)
     return rows[0] if rows else None
@@ -391,6 +443,7 @@ async def admin(m: Message, state: FSMContext):
     await m.answer("👑 Admin panel", reply_markup=kb(
         [("⛔ Bloklash", "a_ban"), ("♻️ Ochish", "a_unban")],
         [("📊 Statistika", "a_stats")],
+        [("⭐ Premium emoji", "a_emoji"), ("🗑 Emojini tozalash", "a_noemoji")],
         [("📨 Xabar yuborish", "a_bc")],
         [("📢 Reklama qo'yish", "a_ad"), ("🗑 Reklamani o'chirish", "a_noad")]))
 
@@ -406,6 +459,14 @@ async def admin_cb(c: CallbackQuery, state: FSMContext):
         await state.set_state(S.ban)
         await state.set_data({"ban": int(c.data == "a_ban")})
         await c.message.answer("Foydalanuvchi ID raqamini yozing.", reply_markup=CANCEL)
+    elif c.data == "a_emoji":
+        await state.set_state(S.emoji)
+        await c.message.answer("Premium emojilarni yuboring (bir nechtasini birga mumkin). Har biri o'zining "
+                               "oddiy ko'rinishi o'rniga ishlatiladi.", reply_markup=CANCEL)
+    elif c.data == "a_noemoji":
+        EMOJI.clear()
+        await q("DELETE FROM settings WHERE key='emoji'")
+        await c.message.answer("🗑 Tozalandi")
     elif c.data == "a_bc":
         await state.set_state(S.broadcast)
         await c.message.answer("Yuboriladigan xabarni jo'nating (matn/rasm/video/fayl).", reply_markup=CANCEL)
@@ -839,6 +900,9 @@ async def main():
     await db.executescript(SCHEMA)
     await migrate()
     bot = Bot(TOKEN)
+    bot.session.middleware(premium_emoji)
+    for row in await q("SELECT value FROM settings WHERE key='emoji'"):
+        EMOJI.update(json.loads(row["value"]))
     dp = Dispatcher()
     dp.include_router(router)
     runner = await start_web()
